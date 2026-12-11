@@ -82,6 +82,23 @@ class LoadTokensTest(StoreTestCase):
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
 
 
+class ImportLocalCredentialsTest(unittest.TestCase):
+    def test_unexpected_shapes_are_auth_errors(self):
+        """Claude Code's file is not ours; a field of the wrong type is an Error line."""
+        for label, data in (
+            ("oauth block a string", {"claudeAiOauth": "x"}),
+            ("expiry not a number", {"claudeAiOauth": {"refreshToken": "r", "expiresAt": "soon"}}),
+            ("scopes not strings", {"claudeAiOauth": {"refreshToken": "r", "scopes": [1]}}),
+        ):
+            with self.subTest(label):
+                path = Path(tempfile.mkdtemp()) / ".credentials.json"
+                path.write_text(json.dumps(data), encoding="utf-8")
+                with mock.patch.object(auth, "refresh_tokens") as refresh:
+                    with self.assertRaises(AuthError):
+                        auth.import_local_credentials(path)
+                refresh.assert_not_called()
+
+
 class RefreshSerializationTest(StoreTestCase):
     """Two threads with an expired token must spend the refresh token once."""
 

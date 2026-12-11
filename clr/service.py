@@ -347,7 +347,9 @@ def _install_systemd(system_scope: bool, config_path: Path | None) -> str:
         env_path.unlink(missing_ok=True)  # no stale tokens from an earlier install
     # An earlier install under another CLR_HOME left its tokens there.
     previous = _unit_env_file(path)
-    if previous is not None and previous != env_path:
+    # resolve(): the same file spelled another way (a `..`, a symlink) is the one
+    # just written, not a stale one.
+    if previous is not None and previous.resolve() != env_path.resolve():
         previous.unlink(missing_ok=True)
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -779,15 +781,28 @@ def _status_windows() -> str:
 
 
 def install(system_scope: bool = False, config_path: Path | None = None) -> str:
-    if require_backend() == "systemd":
-        return _install_systemd(system_scope, config_path)
-    return _install_windows(config_path)
+    kind = require_backend()
+    try:
+        if kind == "systemd":
+            return _install_systemd(system_scope, config_path)
+        return _install_windows(config_path)
+    except OSError as e:
+        # A folder it cannot write (a read-only project, say): an Error line
+        # naming the path, not a traceback.
+        detail = f"{e.filename}: {e.strerror}" if e.filename else str(e)
+        raise ServiceError(f"could not write the service files: {detail}") from e
 
 
 def uninstall(system_scope: bool = False) -> str:
-    if require_backend() == "systemd":
-        return _uninstall_systemd(system_scope)
-    return _uninstall_windows()
+    kind = require_backend()
+    try:
+        if kind == "systemd":
+            return _uninstall_systemd(system_scope)
+        return _uninstall_windows()
+    except OSError as e:
+        # A launcher that cannot be deleted (read-only, say): an Error line, as install gives.
+        detail = f"{e.filename}: {e.strerror}" if e.filename else str(e)
+        raise ServiceError(f"could not remove the service files: {detail}") from e
 
 
 def status(system_scope: bool = False) -> str:

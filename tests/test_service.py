@@ -178,6 +178,17 @@ class InstallSystemdTest(unittest.TestCase):
         self.assertIn("discord-secret",
                       (self.dir / "other" / "service.env").read_text(encoding="utf-8"))
 
+    def test_a_reinstall_naming_the_same_dir_differently_keeps_the_tokens(self):
+        """CLR_HOME spelled with `..` first, plainly second: one file, not a stale one."""
+        (self.dir / "x").mkdir()
+        roundabout = self.dir / "x" / ".." / "app"
+        with mock.patch.multiple(service, APP_DIR=roundabout,
+                                 SERVICE_ENV=roundabout / "service.env"):
+            self.install({"CLR_DISCORD_TOKEN": "discord-secret"})
+        self.install({"CLR_DISCORD_TOKEN": "discord-secret"})
+        self.assertIn("discord-secret",
+                      (self.dir / "app" / "service.env").read_text(encoding="utf-8"))
+
     def hand_installed(self, name, text):
         """A unit set up by hand from `service show`, naming an env file of the user's."""
         own = self.dir / "mine" / name
@@ -205,6 +216,17 @@ class InstallSystemdTest(unittest.TestCase):
                     self.assertEqual(own.read_text(encoding="utf-8"), text)
                     service.unit_path(False).unlink(missing_ok=True)
                     shutil.rmtree(own.parent)
+
+    def test_an_unwritable_location_is_a_service_error(self):
+        """A logs/ that cannot be created is an Error line, not a traceback."""
+        blocker = self.dir / "read-only-project"
+        blocker.write_text("a file where the project folder should be", encoding="utf-8")
+        with mock.patch.object(service, "LOG_DIR", blocker / "logs"), \
+             mock.patch.object(service, "backend", return_value="systemd"), \
+             mock.patch.dict(os.environ, NO_CLR_ENV, clear=True):
+            with self.assertRaises(service.ServiceError) as ctx:
+                service.install()
+        self.assertIn(str(blocker), str(ctx.exception))
 
     def test_missing_log_dir_is_created(self):
         self.install({})
@@ -592,6 +614,23 @@ class WindowsUninstallTest(unittest.TestCase):
             note = service._uninstall_windows()
         stop.assert_called_once()
         self.assertIn("Stopped the running instance", note)
+
+
+    def test_a_launcher_that_cannot_be_removed_is_a_service_error(self):
+        """As for install: an Error line naming the file, not a traceback."""
+        root = Path(tempfile.mkdtemp())
+        launcher = root / "state" / "bot.cmd"
+        denied = PermissionError(13, "Access is denied", str(launcher))
+        with mock.patch.multiple(service, TASK_LAUNCHER=launcher,
+                                 LEGACY_TASK_LAUNCHER=root / "app" / "bot.cmd",
+                                 STARTUP_SCRIPT=root / "Startup" / "bot.cmd"), \
+             mock.patch.object(service, "backend", return_value="windows"), \
+             mock.patch.object(service, "_task_exists", return_value=False), \
+             mock.patch.object(Path, "exists", lambda self: self == launcher), \
+             mock.patch.object(Path, "unlink", side_effect=denied):
+            with self.assertRaises(service.ServiceError) as ctx:
+                service.uninstall()
+        self.assertIn(str(launcher), str(ctx.exception))
 
 
 class WindowsStatusTest(unittest.TestCase):

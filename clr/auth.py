@@ -270,17 +270,22 @@ def import_local_credentials(path: Path | None = None) -> Tokens:
             data = json.load(f)
     except (OSError, ValueError) as e:
         raise AuthError(f"Could not read {path}: {e}") from e
-    oauth = (data.get("claudeAiOauth") if isinstance(data, dict) else None) or {}
-    refresh = oauth.get("refreshToken")
-    if not refresh:
-        raise AuthError(f"{path} has no refreshToken")
+    try:
+        oauth = (data.get("claudeAiOauth") if isinstance(data, dict) else None) or {}
+        refresh = oauth.get("refreshToken")
+        if not refresh:
+            raise AuthError(f"{path} has no refreshToken")
 
-    tokens = Tokens(
-        access_token=oauth.get("accessToken", ""),
-        refresh_token=refresh,
-        expires_at=float(oauth.get("expiresAt", 0)) / 1000.0,
-        scope=" ".join(oauth.get("scopes", [])),
-    )
+        tokens = Tokens(
+            access_token=oauth.get("accessToken", ""),
+            refresh_token=refresh,
+            expires_at=float(oauth.get("expiresAt", 0)) / 1000.0,
+            scope=" ".join(oauth.get("scopes", [])),
+        )
+    except (AttributeError, TypeError, ValueError) as e:
+        # Another program's file: a shape this reader does not expect is an
+        # Error line, as for a corrupt tokens.json, not a traceback.
+        raise AuthError(f"{path} is not in the expected format ({e})") from e
     return refresh_tokens(tokens)
 
 

@@ -7,10 +7,14 @@ __pycache__/
 venv/
 
 # Secrets and local config (tokens live here)
-config.toml
+# Any config passed with -c/--config holds bot tokens, whatever its name
+*.toml
+!config.example.toml
 tokens.json
+.credentials.json
 service.env
 .env
+.env.*
 *.env
 !.env.example
 

@@ -7,7 +7,8 @@ __pycache__/
 venv/
 
 # Secrets and local config (tokens live here)
-# Any config passed with -c/--config holds bot tokens, whatever its name
+# Any config passed with -c/--config holds bot tokens, whatever its name.
+# Note: this also blocks pyproject.toml; add "!pyproject.toml" if you adopt one.
 *.toml
 !config.example.toml
 tokens.json
@@ -35,6 +36,9 @@ tests/FINDINGS.md
 tests/VERIFY.md
 tests/LOG.md
 tests/PASSES.md
+
+# Claude Code per-user settings
+.claude/settings.local.json
 
 # IDE / OS
 .vscode/

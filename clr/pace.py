@@ -129,10 +129,10 @@ def analyze(
     exhausts_at = None
     if used > 0 and elapsed_seconds > 0:
         rate_per_second = used / elapsed_seconds  # percent per second
-        seconds_to_full = 100.0 / rate_per_second
         try:
-            exhausts_at = start + dt.timedelta(seconds=seconds_to_full)
-        except OverflowError:  # so slow a rate that 100% lies past year 9999
+            exhausts_at = start + dt.timedelta(seconds=100.0 / rate_per_second)
+        # So slow a rate that 100% lies past year 9999, or that it underflows to 0.
+        except (OverflowError, ZeroDivisionError):
             exhausts_at = None
 
     margin = used - elapsed_pct

@@ -118,12 +118,28 @@ class AuthenticateCommandTest(unittest.IsolatedAsyncioTestCase):
 class UsageCommandTest(unittest.IsolatedAsyncioTestCase):
     """Only allowed_user_ids see the quota report."""
 
-    async def invoke(self, user_id):
+    async def invoke(self, user_id, error=None):
         command = discord_bot._make_usage_command(cfg())
         interaction = StubInteraction(user_id)
-        with mock.patch.object(discord_bot, "build_embed", return_value="embed") as build:
+        with mock.patch.object(discord_bot, "build_embed", return_value="embed",
+                               side_effect=error) as build:
             await command.callback(interaction)
         return interaction, build
+
+    async def test_a_lapsed_login_or_unreadable_usage_is_named_privately(self):
+        """README: when the refresh token lapses, /usage reports the auth error."""
+        from clr.usage import UsageError
+
+        for error, heading in (
+            (AuthError("Token refresh failed (HTTP 400): stale"), "Auth problem"),
+            (UsageError("Usage endpoint returned HTTP 502: down"), "Could not read usage"),
+        ):
+            with self.subTest(heading):
+                interaction, _ = await self.invoke(OWNER, error=error)
+                content, kwargs = interaction.followup.messages[0]
+                self.assertIn(heading, content)
+                self.assertIn(str(error), content)
+                self.assertTrue(kwargs["ephemeral"])
 
     async def test_stranger_is_refused_and_logged(self):
         with self.assertLogs(discord_bot.log, level="WARNING") as logs:
@@ -184,6 +200,20 @@ class StatusCommandTest(unittest.IsolatedAsyncioTestCase):
         embed = interaction.followup.messages[0][1]["embed"]
         self.assertEqual(embed.title, "Not logged in")
         self.assertIn("/authenticate", embed.description)
+
+    async def test_an_unreadable_token_file_is_an_auth_problem_reply(self):
+        """A corrupt tokens.json is named privately, not an "Unexpected error"."""
+        command = discord_bot._make_status_command(cfg())
+        interaction = StubInteraction(OWNER)
+        interaction.client = StubClient()
+        corrupt = AuthError("tokens.json is corrupt (expires_at out of range: inf)")
+        with mock.patch.object(discord_bot, "load_tokens", side_effect=corrupt):
+            await command.callback(interaction)
+        content, kwargs = interaction.followup.messages[0]
+        self.assertIn("Auth problem", content)
+        self.assertIn("tokens.json is corrupt", content)
+        self.assertTrue(kwargs["ephemeral"])
+        self.assertTrue(interaction.response.defer_kwargs["ephemeral"])
 
     async def test_tokens_are_read_off_the_event_loop(self):
         """A refresh holds the token lock; waiting for it must not stall the bot."""

@@ -236,6 +236,15 @@ class ConfigUseTest(unittest.TestCase):
         # The -c file itself was checked, not the default config.
         self.assertIn(str(missing), str(ctx.exception))
 
+    def test_show_is_told_the_c_path(self):
+        """`service show -c <file>` prints what `install -c <file>` would write."""
+        other = Path(tempfile.mkdtemp()) / "other.toml"
+        args = types.SimpleNamespace(action="show", config=str(other), system=False)
+        with mock.patch("clr.service.show", return_value="shown") as show, \
+             contextlib.redirect_stdout(io.StringIO()):
+            cli.cmd_service(args)
+        show.assert_called_once_with(system_scope=False, config_path=other)
+
     def test_install_without_a_service_manager_says_so_first(self):
         """No config advice on a host that has nothing to install into."""
         from clr.service import ServiceError
@@ -280,6 +289,22 @@ class InstallPreflightTest(unittest.TestCase):
         install, error = self.install(self.ENABLED)
         self.assertIsNone(error)
         install.assert_called_once()
+
+    def test_a_c_path_reaches_install(self):
+        """install is told the -c file, so the unit or launcher can carry it."""
+        app = Path(tempfile.mkdtemp())
+        (app / "tokens.json").write_text("{}", encoding="utf-8")
+        other = app / "other.toml"
+        other.write_text(self.ENABLED, encoding="utf-8")
+        args = types.SimpleNamespace(action="install", config=str(other), system=False)
+        with mock.patch.dict(os.environ, {**NO_CLR_ENV, "CLR_HOME": str(app)}, clear=True), \
+             mock.patch("clr.service.backend", return_value="systemd"), \
+             mock.patch("clr.service.service_app_dir", return_value=app), \
+             mock.patch("importlib.util.find_spec", return_value=object()), \
+             mock.patch("clr.service.install", return_value="installed") as install, \
+             contextlib.redirect_stdout(io.StringIO()):
+            cli.cmd_service(args)
+        install.assert_called_once_with(system_scope=False, config_path=other)
 
     def test_not_logged_in_is_refused(self):
         install, error = self.install(self.ENABLED, logged_in=False)
@@ -338,6 +363,13 @@ class RunStartupTest(unittest.TestCase):
 
     def test_tokens_are_read_and_the_instance_recorded_before_the_bots_start(self):
         self.assertEqual(self.run_cmd(), ["load_tokens", "record_running_instance", "asyncio.run"])
+
+    def test_a_second_service_instance_does_not_start(self):
+        """Another account's logon fires the task again; the running bot stays the only one."""
+        with mock.patch.object(cli, "another_instance_running", return_value=4242), \
+             self.assertLogs("clr", "INFO") as logs:
+            self.assertEqual(self.run_cmd(), ["load_tokens"])
+        self.assertIn("already running (PID 4242)", logs.output[0])
 
     def test_a_corrupt_token_file_stops_run_before_anything_starts(self):
         from clr.auth import AuthError
@@ -646,6 +678,42 @@ class TelegramEditedMessageTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(telegram_bot, "build_message", return_value="report"):
             await handler(update, context)
         self.assertEqual(replies, ["report"])
+
+    async def test_a_lapsed_login_or_unreadable_usage_is_named(self):
+        """README: when the refresh token lapses, /usage reports the auth error, HTML-escaped."""
+        from clr.auth import AuthError
+        from clr.usage import UsageError
+
+        async def send_chat_action(*args):
+            pass
+
+        cfg = Config(telegram=TelegramConfig(enabled=True, token="t", allowed_user_ids=[7]))
+        handler = telegram_bot._make_handler(cfg)
+        for error, heading in (
+            (AuthError("Token refresh failed: <stale>"), "Auth problem"),
+            (UsageError("Usage endpoint returned HTTP 502: <html>"), "Could not read usage"),
+        ):
+            with self.subTest(heading):
+                replies = []
+
+                async def reply_text(text, **kwargs):
+                    replies.append(text)
+
+                update = types.SimpleNamespace(
+                    effective_user=types.SimpleNamespace(id=7),
+                    effective_chat=types.SimpleNamespace(id=1),
+                    effective_message=types.SimpleNamespace(reply_text=reply_text),
+                )
+                context = types.SimpleNamespace(
+                    bot=types.SimpleNamespace(send_chat_action=send_chat_action))
+                with mock.patch.object(telegram_bot, "build_message", side_effect=error):
+                    await handler(update, context)
+                self.assertEqual(len(replies), 1)
+                self.assertIn(heading, replies[0])
+                # Telegram's HTML parse mode rejects a raw "<" in the reply.
+                self.assertIn("&lt;", replies[0])
+                self.assertNotIn("<stale>", replies[0])
+                self.assertNotIn("<html>", replies[0])
 
     async def test_stranger_gets_silence_and_is_logged(self):
         """Unlisted users get no reply and no typing indicator."""

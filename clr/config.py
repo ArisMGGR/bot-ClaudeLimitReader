@@ -33,9 +33,12 @@ _PATH_ERRORS: dict[str, ConfigError] = {}
 
 
 def _env_path(name: str, default: Path) -> Path:
-    # An empty variable counts as unset, as it does for the tokens; Path("")
-    # would otherwise mean the current directory.
-    raw = os.environ.get(name) or default
+    # Surrounding whitespace is dropped and a blank variable counts as unset, as
+    # for the tokens: cmd.exe's `set CLR_HOME= C:\x` keeps the space, and
+    # Path(" C:\x") or Path(" ") would otherwise lie under the current directory.
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        raw = default
     try:
         path = expand_path(raw, f"{name}=")
     except ConfigError as e:

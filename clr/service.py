@@ -90,7 +90,7 @@ def service_app_dir() -> Path:
     RHEL and Fedora), which points APP_DIR at /root. Unless CLR_HOME names the
     directory, the service belongs to SUDO_USER, so use that user's home.
     """
-    if os.environ.get("CLR_HOME"):
+    if os.environ.get("CLR_HOME", "").strip():  # blank counts as unset, as in config
         return APP_DIR.absolute()
     geteuid = getattr(os, "geteuid", None)
     user = os.environ.get("SUDO_USER")
@@ -119,7 +119,7 @@ def service_environment(config_path: Path | None = None) -> dict[str, str]:
     env = {"CLR_HOME": str(app_dir)}
     if config_path:
         config = Path(config_path)
-    elif os.environ.get("CLR_CONFIG"):
+    elif os.environ.get("CLR_CONFIG", "").strip():
         config = DEFAULT_CONFIG_PATH
     else:
         return env
@@ -139,8 +139,13 @@ def token_environment() -> dict[str, str]:
 
 
 def _run(cmd: list[str]) -> subprocess.CompletedProcess:
+    # schtasks and taskkill write the console's OEM code page, not the ANSI
+    # one text=True assumes; on a localized Windows the two differ.
+    encoding = "oem" if sys.platform == "win32" else None
     try:
-        return subprocess.run(cmd, capture_output=True, text=True)
+        return subprocess.run(
+            cmd, capture_output=True, text=True, encoding=encoding, errors="replace"
+        )
     except OSError as e:
         raise ServiceError(f"could not execute {cmd[0]}: {e}") from e
 
@@ -318,8 +323,11 @@ def _install_systemd(system_scope: bool, config_path: Path | None) -> str:
             "first with `sudo python run.py service uninstall --system`"
         )
 
-    # Under sudo, run the service as the user who owns the tokens.
-    user = os.environ.get("SUDO_USER")
+    # Under sudo, run the service as the user who owns the tokens. Only as
+    # root: `sudo -u <account>` also sets SUDO_USER, and a non-root process
+    # cannot chown to it.
+    geteuid = getattr(os, "geteuid", None)
+    user = os.environ.get("SUDO_USER") if geteuid is not None and geteuid() == 0 else None
 
     # ReadWritePaths= refuses to start the unit if the app dir is missing (logs/
     # is '-'-prefixed, so it is only skipped), and the service cannot create
@@ -343,8 +351,8 @@ def _install_systemd(system_scope: bool, config_path: Path | None) -> str:
         write_private(env_path, env_text.encode())
         if user:
             shutil.chown(env_path, user=user)
-    else:
-        env_path.unlink(missing_ok=True)  # no stale tokens from an earlier install
+    elif _written_by_install(env_path):
+        env_path.unlink()  # no stale tokens from an earlier install
     # An earlier install under another CLR_HOME left its tokens there.
     previous = _unit_env_file(path)
     # resolve(): the same file spelled another way (a `..`, a symlink) is the one
@@ -424,8 +432,10 @@ def _uninstall_systemd(system_scope: bool) -> str:
     # Ignore a failure here: a unit that never started still needs its file gone.
     _systemctl(system_scope, "disable", "--now", SERVICE_NAME)
     # The tokens the unit names, wherever it was installed from, and this
-    # shell's own (an install without tokens references none).
-    env_files = {service_env_path(), _unit_env_file(path)} - {None}
+    # shell's own (an install without tokens references none); only as
+    # `install` writes them, so a hand-extended file is left alone.
+    own = service_env_path()
+    env_files = {own if _written_by_install(own) else None, _unit_env_file(path)} - {None}
     try:
         path.unlink()
         for env_file in env_files:
@@ -462,9 +472,9 @@ def _status_systemd(system_scope: bool) -> str:
 # task's command line cannot set environment variables.
 
 STARTUP_DIR = (
-    Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+    Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
     / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-)
+).absolute()
 STARTUP_SCRIPT = STARTUP_DIR / f"{TASK_NAME}.cmd"
 # Not in APP_DIR: that follows CLR_HOME, so a shell without the install's
 # CLR_HOME could neither find the launcher (it holds the tokens) to remove
@@ -621,6 +631,19 @@ def _recorded_instance() -> int | None:
     if started and _process_started(pid) == started:
         return pid
     return None
+
+
+def another_instance_running() -> int | None:
+    """For `run` started as the Windows service: the PID of a recorded bot still running.
+
+    The logon task fires at any user's logon, so another account signing in
+    would start a second bot in the installer's session; `run` then stops.
+    """
+    if sys.platform != "win32" or not os.environ.get(SERVICE_FLAG):
+        return None
+    pid = _recorded_instance()
+    # The install-time spawn records a venv's pythonw.exe redirector: our parent.
+    return None if pid in (None, os.getpid(), os.getppid()) else pid
 
 
 def _spawn_detached(config_path: Path | None = None) -> int:
@@ -830,11 +853,14 @@ def show(system_scope: bool = False, config_path: Path | None = None) -> str:
             config_path, "delete this file to stop the bot starting at logon", False
         )
         return f"{STARTUP_SCRIPT}:\n\n" + "\n".join(body)
+    # SUDO_USER only as root, as _install_systemd uses it: `sudo -u <account>`
+    # sets it too, and install writes no User= then.
+    geteuid = getattr(os, "geteuid", None)
     unit = render_unit(
         UnitOptions(
             system_scope=system_scope,
             config_path=config_path,
-            user=os.environ.get("SUDO_USER"),
+            user=os.environ.get("SUDO_USER") if geteuid is not None and geteuid() == 0 else None,
         )
     )
     env_text = render_service_env(reveal_tokens=False)

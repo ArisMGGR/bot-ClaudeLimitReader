@@ -24,7 +24,7 @@ from .config import (
 from .logs import Outage, build_handler as build_log_handler, heartbeat
 from .pace import humanize
 from .render import render_plain
-from .service import ServiceError, record_running_instance
+from .service import ServiceError, another_instance_running, record_running_instance
 from .setup import cmd_setup, interactive_login
 from .usage import UsageError, fetch_usage
 
@@ -261,6 +261,10 @@ def cmd_run(args) -> int:
     cfg = load_config(args.config)
     _preflight(cfg, args.config or DEFAULT_CONFIG_PATH, TOKEN_PATH)
     load_tokens()  # a corrupt token file fails now, not on the first /usage
+    other = another_instance_running()
+    if other is not None:
+        log.info("the service's bot is already running (PID %s); not starting a second one", other)
+        return 0
     record_running_instance()  # Windows service only; lets install/uninstall stop it
 
     try:

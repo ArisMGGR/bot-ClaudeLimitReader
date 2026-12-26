@@ -165,6 +165,36 @@ class GuildPromptTest(unittest.TestCase):
         self.assertEqual(self.ask("1 2", "3"), 3)
 
 
+class PacePromptTest(unittest.TestCase):
+    """The wizard re-asks for what the loader would refuse, so it never writes it."""
+
+    def ask(self, answers, **bounds):
+        replies = iter(answers)
+        with mock.patch.object(setup, "_ask", lambda *a, **k: next(replies)), \
+             contextlib.redirect_stdout(io.StringIO()):
+            return setup._ask_float("x", 1.0, **bounds)
+
+    def test_tolerance_refuses_negative_and_non_finite(self):
+        self.assertEqual(self.ask(["-1", "nan", "inf", "5"], minimum=0.0, inclusive=True), 5.0)
+        self.assertEqual(self.ask(["0"], minimum=0.0, inclusive=True), 0.0)
+
+    def test_ratio_refuses_zero_and_non_finite(self):
+        self.assertEqual(self.ask(["0", "-inf", "nan", "abc", "1.5"], minimum=0.0, inclusive=False), 1.5)
+
+    def test_the_wizards_own_prompts_use_the_loaders_bounds(self):
+        """Through _step_platforms: the bounds it passes, not only the helper's check."""
+        replies = iter(["-1", "0", "0", "1.5"])  # tolerance -1 refused, 0 kept; ratio 0 refused
+        yes_no = iter([True, False, True])  # Discord on, Telegram off, customize pace
+        with mock.patch.object(setup, "_ask", lambda *a, **k: next(replies)), \
+             mock.patch.object(setup, "_ask_yes_no", lambda *a, **k: next(yes_no)), \
+             mock.patch.object(setup, "_ask_secret", return_value="t"), \
+             mock.patch.object(setup, "_ask_ids", return_value=[1]), \
+             mock.patch.object(setup, "_ask_guild_id", return_value=None), \
+             contextlib.redirect_stdout(io.StringIO()):
+            answers = setup._step_platforms()
+        self.assertEqual((answers["tolerance_points"], answers["critical_ratio"]), (0.0, 1.5))
+
+
 class EnvironmentTokenPromptTest(unittest.TestCase):
     """A declined CLR_*_TOKEN must not override the token typed instead."""
 
@@ -226,6 +256,22 @@ class LoginWithoutInputTest(unittest.TestCase):
             with self.assertRaises(ConfigError) as ctx:
                 setup._ask("Enable Discord?")
         self.assertIn("setup needs an interactive terminal", str(ctx.exception))
+
+
+class LoginStepTest(unittest.TestCase):
+    """Setup's login step is the remedy for a token store it cannot read."""
+
+    def test_a_corrupt_store_is_replaced_by_a_new_login(self):
+        from clr.auth import AuthError
+
+        out = io.StringIO()
+        with mock.patch.object(setup, "load_tokens", side_effect=AuthError("tokens.json is corrupt")), \
+             mock.patch.object(setup, "_ask_yes_no", return_value=False), \
+             mock.patch.object(setup, "interactive_login") as login, \
+             contextlib.redirect_stdout(out):
+            setup._step_login()
+        login.assert_called_once_with(import_local=False)
+        self.assertIn("tokens.json is corrupt", out.getvalue())
 
 
 class NoTerminalMessageTest(unittest.TestCase):
@@ -395,6 +441,15 @@ class LoadConfigValidationTest(unittest.TestCase):
         )
         self.assertEqual(cfg.discord.token, "file-token")
 
+    def test_an_environment_token_takes_precedence_over_the_file_token(self):
+        """As README, config.example.toml and .env.example promise."""
+        text = ('[discord]\nenabled = true\ntoken = "file-token"\nallowed_user_ids = [1]\n'
+                '[telegram]\nenabled = true\ntoken = "1:file"\nallowed_user_ids = [1]\n')
+        cfg = self.load(text, env={"CLR_DISCORD_TOKEN": "env-token",
+                                   "CLR_TELEGRAM_TOKEN": "2:env"})
+        self.assertEqual(cfg.discord.token, "env-token")
+        self.assertEqual(cfg.telegram.token, "2:env")
+
     def test_tokens_lose_surrounding_whitespace(self):
         """Telegram puts the token in its URL verbatim; a CR or a space would break it."""
         text = ('[discord]\nenabled = true\ntoken = " file-token\\t"\nallowed_user_ids = [1]\n'
@@ -494,6 +549,35 @@ class EmptyPathVariablesTest(unittest.TestCase):
         app_dir, config = (Path(line) for line in out.stdout.splitlines())
         self.assertEqual(app_dir, Path.home() / ".claudelimitreader")
         self.assertEqual(config, app_dir / "config.toml")
+
+    def test_blank_values_fall_back_to_the_defaults(self):
+        """Whitespace only counts as unset, as for the tokens; not a folder named ' '."""
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CLR_")}
+        env.update(CLR_HOME="  ", CLR_CONFIG=" \t")
+        out = subprocess.run(
+            [sys.executable, "-B", "-c",
+             "from clr.config import APP_DIR, DEFAULT_CONFIG_PATH;"
+             "print(APP_DIR); print(DEFAULT_CONFIG_PATH)"],
+            cwd=Path(__file__).resolve().parent.parent,
+            env=env, capture_output=True, text=True, check=True,
+        )
+        app_dir, config = (Path(line) for line in out.stdout.splitlines())
+        self.assertEqual(app_dir, Path.home() / ".claudelimitreader")
+        self.assertEqual(config, app_dir / "config.toml")
+
+    def test_surrounding_whitespace_is_dropped(self):
+        """cmd.exe's `set CLR_HOME= C:\\x` keeps the space; it must not move the dir under the cwd."""
+        home = Path(tempfile.mkdtemp()).absolute()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CLR_")}
+        env.update(CLR_HOME=f" {home} ", CLR_CONFIG=f"\t{home / 'c.toml'} ")
+        out = subprocess.run(
+            [sys.executable, "-B", "-c",
+             "from clr.config import APP_DIR, DEFAULT_CONFIG_PATH;"
+             "print(APP_DIR); print(DEFAULT_CONFIG_PATH)"],
+            cwd=Path(__file__).resolve().parent.parent,
+            env=env, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(out.stdout.splitlines(), [str(home), str(home / "c.toml")])
 
     def test_an_unknown_home_is_recorded_not_raised(self):
         """`CLR_HOME=~nosuchuser` must not crash the import."""

@@ -13,6 +13,7 @@ client_id with `unauthorized_client`.)
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import hashlib
 import http.client
 import json
@@ -77,10 +78,16 @@ class Tokens:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Tokens":
+        expires_at = float(d.get("expires_at", 0))
+        try:
+            # As in from_response: `status` and /status show it with fromtimestamp.
+            dt.datetime.fromtimestamp(expires_at, dt.timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            raise ValueError(f"expires_at out of range: {expires_at!r}") from None
         return cls(
             access_token=d["access_token"],
             refresh_token=d["refresh_token"],
-            expires_at=float(d.get("expires_at", 0)),
+            expires_at=expires_at,
             scope=d.get("scope", ""),
             account_email=d.get("account_email", ""),
         )
@@ -88,10 +95,21 @@ class Tokens:
     @classmethod
     def from_response(cls, r: dict, fallback_refresh: str = "") -> "Tokens":
         account = r.get("account") or {}
+        try:
+            expires_at = time.time() + float(r.get("expires_in", 28800))
+            # `status` and /status show the expiry with fromtimestamp, which
+            # refuses Infinity, NaN and times outside its range.
+            dt.datetime.fromtimestamp(expires_at, dt.timezone.utc)
+        except (TypeError, ValueError, OverflowError, OSError):
+            # The server's reply, not ours: an Error line, not a traceback,
+            # and never an expiry stored in tokens.json that cannot be shown.
+            raise AuthError(
+                f"The token endpoint returned an unreadable expires_in: {r.get('expires_in')!r:.100}"
+            ) from None
         return cls(
             access_token=r["access_token"],
             refresh_token=r.get("refresh_token") or fallback_refresh,
-            expires_at=time.time() + float(r.get("expires_in", 28800)),
+            expires_at=expires_at,
             scope=r.get("scope", ""),
             account_email=account.get("email_address", "") if isinstance(account, dict) else "",
         )

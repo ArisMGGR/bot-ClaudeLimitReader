@@ -202,6 +202,9 @@ class TestPace(unittest.TestCase):
         for label, entry in (
             ("tiny percent", {"percent": 1e-4,
                               "resets_at": (now + dt.timedelta(days=1)).isoformat()}),
+            # So small that percent per second underflows to 0.0.
+            ("denormal percent", {"percent": 5e-324,
+                                  "resets_at": (now + dt.timedelta(days=3)).isoformat()}),
             ("year-1 reset", {"percent": 5, "resets_at": "0001-01-02T00:00:00Z"}),
             ("year-1 with offset", {"percent": 5, "resets_at": "0001-01-01T00:00:00+14:00"}),
         ):
@@ -271,6 +274,17 @@ class TestRender(unittest.TestCase):
         report = self.burning_session(70)  # 70% spent, 50% elapsed: 1.4x, ahead
         self.assertIn("Overspending", pace_block(report))
         self.assertEqual(overall_color(report), COLOR_WARN)
+
+    def test_a_critical_weekly_pace_colours_the_embed_red(self):
+        """The README sample: 33% spent 20% into the week is critical, though every icon is green."""
+        now = dt.datetime.now(UTC)
+        report = parse_usage({"limits": [
+            {"kind": "weekly_all", "group": "weekly", "percent": 33,
+             "resets_at": (now + dt.timedelta(days=5, hours=14)).isoformat()},
+        ]})
+        self.assertEqual({_severity_icon(w) for w in report.windows}, {"🟢"})
+        self.assertIn("Overspending badly", pace_block(report))
+        self.assertEqual(overall_color(report), COLOR_CRIT)
 
     def test_plain_report_contains_key_facts(self):
         text = render_plain(parse_usage(LIVE_PAYLOAD))

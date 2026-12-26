@@ -44,6 +44,10 @@ class LoadTokensTest(StoreTestCase):
             ("null", b"null"),
             ("bad expiry", b'{"access_token": "a", "refresh_token": "r", "expires_at": "soon"}'),
             ("bad utf-8", b"\xff\xfe\x00"),
+            # Numbers, but no date `status` can show.
+            ("huge expiry", b'{"access_token": "a", "refresh_token": "r", "expires_at": 1e20}'),
+            ("infinite expiry", b'{"access_token": "a", "refresh_token": "r", "expires_at": Infinity}'),
+            ("nan expiry", b'{"access_token": "a", "refresh_token": "r", "expires_at": NaN}'),
         ):
             with self.subTest(label):
                 self.path.write_bytes(raw)
@@ -140,6 +144,16 @@ class RefreshSerializationTest(StoreTestCase):
         post.assert_called_once()
         self.assertEqual(tokens.access_token, "new")
 
+    def test_a_reply_without_them_keeps_the_refresh_token_and_account(self):
+        """What the refresh reply leaves out is carried over, returned and stored."""
+        self.store(account_email="owner@example.com")
+        reply = (200, {"access_token": "new", "expires_in": 3600})
+        with mock.patch.object(auth, "_post", return_value=reply):
+            fresh = auth.get_access_token() and auth.load_tokens()
+        self.assertEqual(fresh.access_token, "new")
+        self.assertEqual(fresh.refresh_token, "old-refresh")
+        self.assertEqual(fresh.account_email, "owner@example.com")
+
 
 class FinishLoginTest(unittest.TestCase):
     def test_a_mismatched_state_is_refused_before_the_exchange(self):
@@ -158,6 +172,17 @@ class FinishLoginTest(unittest.TestCase):
             tokens = auth.finish_login(pending, f"the-code#{pending.state}")
         self.assertEqual(post.call_args.args[1]["code"], "the-code")
         self.assertEqual(tokens.access_token, "a")
+
+    def test_an_unreadable_expiry_is_an_auth_error(self):
+        """The token endpoint's expires_in is not ours to trust; no traceback."""
+        pending = auth.start_login()
+        for value in ("soon", None, [1], float("inf"), float("-inf"), float("nan"), 1e20, -1e20):
+            with self.subTest(value=value):
+                reply = (200, {"access_token": "a", "expires_in": value})
+                with mock.patch.object(auth, "_post", return_value=reply):
+                    with self.assertRaises(AuthError) as ctx:
+                        auth.finish_login(pending, "the-code")
+                self.assertIn("expires_in", str(ctx.exception))
 
 
 class NetworkErrorTest(unittest.TestCase):
@@ -188,6 +213,37 @@ class NetworkErrorTest(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", return_value=response):
             with self.assertRaises(UsageError):
                 usage._get("https://example.invalid/usage", "token")
+
+    def test_a_token_error_body_that_is_not_an_object_is_an_auth_error(self):
+        """A JSON list or string from the token endpoint is reported, not a traceback."""
+        pending = auth.start_login()
+        for raw in (b'["bad"]', b'"bad"'):
+            with self.subTest(raw):
+                error = urllib.error.HTTPError(
+                    "https://example.invalid", 400, "", {}, io.BytesIO(raw)
+                )
+                with mock.patch("urllib.request.urlopen", side_effect=error):
+                    with self.assertRaises(AuthError) as ctx:
+                        auth.finish_login(pending, "the-code")
+                self.assertIn("HTTP 400", str(ctx.exception))
+
+    def test_a_usage_body_that_is_not_an_object_is_a_usage_error(self):
+        """A JSON list from the usage endpoint, on success or error, is reported, not a traceback."""
+        ok = mock.MagicMock()
+        ok.__enter__.return_value = ok
+        ok.status = 200
+        ok.read.return_value = b"[1, 2]"
+        for label, patch in (
+            ("200", dict(return_value=ok)),
+            ("502", dict(side_effect=urllib.error.HTTPError(
+                "https://example.invalid", 502, "", {}, io.BytesIO(b'["x"]')))),
+        ):
+            with self.subTest(label), \
+                 mock.patch("urllib.request.urlopen", **patch), \
+                 mock.patch.object(usage, "get_access_token", return_value="token"), \
+                 mock.patch.object(usage, "load_tokens", return_value=None):
+                with self.assertRaises(UsageError):
+                    usage.fetch_usage()
 
     def test_a_truncated_body_is_a_domain_error(self):
         """IncompleteRead is an HTTPException, not an OSError."""

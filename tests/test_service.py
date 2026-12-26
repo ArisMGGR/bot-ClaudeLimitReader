@@ -189,6 +189,20 @@ class InstallSystemdTest(unittest.TestCase):
         self.assertIn("discord-secret",
                       (self.dir / "app" / "service.env").read_text(encoding="utf-8"))
 
+    def test_a_percent_in_the_paths_survives_the_unit(self):
+        """systemd reads % as a specifier: the unit doubles it, and uninstall undoes that."""
+        app = self.dir / "100%app"
+        run_py = self.dir / "50% off" / "run.py"
+        with mock.patch.multiple(service, APP_DIR=app, SERVICE_ENV=app / "service.env"), \
+             mock.patch.object(service, "entry_point", return_value=("/usr/bin/python3", run_py)):
+            self.install({"CLR_DISCORD_TOKEN": "discord-secret"})
+        unit = service.unit_path(False).read_text(encoding="utf-8")
+        self.assertIn(f"EnvironmentFile=-{str(app / 'service.env').replace('%', '%%')}\n", unit)
+        self.assertIn(f"WorkingDirectory={str(run_py.parent).replace('%', '%%')}\n", unit)
+        with self.elsewhere(), mock.patch.dict(os.environ, NO_CLR_ENV, clear=True):
+            service._uninstall_systemd(system_scope=False)
+        self.assertFalse((app / "service.env").exists())
+
     def hand_installed(self, name, text):
         """A unit set up by hand from `service show`, naming an env file of the user's."""
         own = self.dir / "mine" / name
@@ -216,6 +230,24 @@ class InstallSystemdTest(unittest.TestCase):
                     self.assertEqual(own.read_text(encoding="utf-8"), text)
                     service.unit_path(False).unlink(missing_ok=True)
                     shutil.rmtree(own.parent)
+
+    def test_a_hand_extended_service_env_in_the_app_dir_is_kept(self):
+        """The path `service show` prints, with a line of the user's added: never deleted."""
+        own = self.dir / "app" / "service.env"
+        text = "CLR_DISCORD_TOKEN='x'\nHTTPS_PROXY=http://proxy:3128\n"
+        for action in ("uninstall", "install without tokens"):
+            with self.subTest(action=action):
+                own.write_text(text, encoding="utf-8")
+                unit = service.unit_path(False)
+                unit.parent.mkdir(parents=True, exist_ok=True)
+                unit.write_text(f"[Service]\nEnvironmentFile=-{own}\n", encoding="utf-8")
+                if action == "uninstall":
+                    with mock.patch.dict(os.environ, NO_CLR_ENV, clear=True):
+                        service._uninstall_systemd(system_scope=False)
+                else:
+                    self.install({})
+                self.assertEqual(own.read_text(encoding="utf-8"), text)
+                unit.unlink(missing_ok=True)
 
     def test_an_unwritable_location_is_a_service_error(self):
         """A logs/ that cannot be created is an Error line, not a traceback."""
@@ -276,6 +308,40 @@ class InstallSystemdTest(unittest.TestCase):
             service._install_systemd(system_scope=True, config_path=None)
         self.assertIn(str(unit), str(ctx.exception))
 
+    def test_a_system_unit_installed_under_sudo_runs_as_the_sudo_user(self):
+        """The unit `install` writes, not only `show`'s, carries User=$SUDO_USER."""
+        env = {**NO_CLR_ENV, "SUDO_USER": "alice", "CLR_HOME": str(self.dir / "app")}
+        with mock.patch.object(service.os, "geteuid", lambda: 0, create=True), \
+             mock.patch.object(service, "_home_of", lambda user: self.dir / "alice"), \
+             mock.patch.object(service.shutil, "chown", lambda *a, **k: None), \
+             mock.patch.dict(os.environ, env, clear=True):
+            service._install_systemd(system_scope=True, config_path=None)
+        unit = service.unit_path(True).read_text(encoding="utf-8")
+        self.assertIn("User=alice\n", unit)
+
+    def test_sudo_u_as_a_non_root_account_chowns_nothing(self):
+        """`sudo -u bot` sets SUDO_USER too; only root may hand files to it."""
+        env = {**NO_CLR_ENV, "SUDO_USER": "admin", "CLR_HOME": str(self.dir / "fresh"),
+               "CLR_DISCORD_TOKEN": "discord-secret"}
+        chown = mock.Mock(side_effect=PermissionError(1, "Operation not permitted"))
+        with mock.patch.object(service.os, "geteuid", lambda: 1000, create=True), \
+             mock.patch.object(service, "APP_DIR", self.dir / "fresh"), \
+             mock.patch.object(service, "SERVICE_ENV", self.dir / "fresh" / "service.env"), \
+             mock.patch.object(service.shutil, "chown", chown), \
+             mock.patch.dict(os.environ, env, clear=True):
+            service._install_systemd(system_scope=False, config_path=None)
+        chown.assert_not_called()
+        self.assertTrue((self.dir / "fresh" / "service.env").exists())
+
+    def test_a_c_path_goes_into_the_installed_unit(self):
+        """The unit `install` writes, not only `render_unit`'s, carries the -c path."""
+        other = self.dir / "other.toml"
+        env = {**NO_CLR_ENV, "CLR_HOME": str(self.dir / "app")}
+        with mock.patch.dict(os.environ, env, clear=True):
+            service._install_systemd(system_scope=False, config_path=other)
+        unit = service.unit_path(False).read_text(encoding="utf-8")
+        self.assertIn([f"CLR_CONFIG={other.absolute()}"], directive(unit, "Environment"))
+
     def test_status_names_a_unit_in_the_other_scope(self):
         for scope in (True, False):
             service.unit_path(scope).parent.mkdir(parents=True, exist_ok=True)
@@ -302,6 +368,14 @@ class SudoAppDirTest(unittest.TestCase):
         self.assertEqual(app_dir, expected)
         self.assertEqual(env_path, expected / "service.env")
         self.assertIn([str(expected)], directive(unit, "ReadWritePaths"))
+        self.assertIn([f"CLR_HOME={expected}"], directive(unit, "Environment"))
+        self.assertNotIn("CLR_CONFIG", unit)
+
+    def test_blank_variables_count_as_unset_here_too(self):
+        """As in config: a blank CLR_HOME / CLR_CONFIG must not point the unit at root's files."""
+        app_dir, _, unit = self.render({"CLR_HOME": "  ", "CLR_CONFIG": " \t"})
+        expected = Path("/home/alice") / service.APP_DIR.name
+        self.assertEqual(app_dir, expected)
         self.assertIn([f"CLR_HOME={expected}"], directive(unit, "Environment"))
         self.assertNotIn("CLR_CONFIG", unit)
 
@@ -372,6 +446,17 @@ class WindowsCommandTest(unittest.TestCase):
 
     def test_task_name_has_no_service_suffix(self):
         self.assertEqual(service.TASK_NAME, "claude-limit-reader-bot")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows code pages")
+    def test_localized_tool_output_is_read_not_lost(self):
+        # A Greek schtasks writes cp737 (OEM); bytes the ANSI cp1253 cannot
+        # decode must not kill the reader thread and leave the output None.
+        raw = "ΣΦΑΛΜΑ: Κατάσταση".encode("cp737")
+        code = f"import sys; sys.stdout.buffer.write({raw!r}); sys.stderr.buffer.write({raw!r})"
+        proc = service._run([sys.executable, "-c", code])
+        self.assertIsInstance(proc.stdout, str)
+        self.assertIsInstance(proc.stderr, str)
+        self.assertTrue(proc.stdout)
 
 
 class WindowsLauncherTest(unittest.TestCase):
@@ -521,6 +606,27 @@ class WindowsReinstallTest(unittest.TestCase):
                 service.record_running_instance()
         self.assertEqual(pid_file.read_text(encoding="utf-8"), f"{os.getpid()} 777")
 
+    def test_a_second_service_start_finds_the_running_bot(self):
+        """The logon task fires at any user's logon; only one bot may run."""
+        pid_file = Path(tempfile.mkdtemp()) / "service.pid"
+        cases = (
+            ("another bot", "4242 777", "1", 4242),
+            ("itself", f"{os.getpid()} 777", "1", None),
+            ("its venv redirector", f"{os.getppid()} 777", "1", None),
+            ("nothing recorded", None, "1", None),
+            ("a plain run", "4242 777", "", None),
+        )
+        for name, record, flag, expected in cases:
+            with self.subTest(name), \
+                 mock.patch.object(service, "PID_FILE", pid_file), \
+                 mock.patch.object(service.sys, "platform", "win32"), \
+                 mock.patch.object(service, "_process_started", return_value=777), \
+                 mock.patch.dict(os.environ, {service.SERVICE_FLAG: flag}):
+                pid_file.unlink(missing_ok=True)
+                if record is not None:
+                    pid_file.write_text(record, encoding="utf-8")
+                self.assertEqual(service.another_instance_running(), expected)
+
 
 class WindowsModeSwitchTest(unittest.TestCase):
     """The Startup launcher and the scheduled task never coexist."""
@@ -554,6 +660,22 @@ class WindowsModeSwitchTest(unittest.TestCase):
         self.assertFalse(service.STARTUP_SCRIPT.exists())
         self.assertIn("Removed the Startup-folder launcher", note)
 
+    def test_a_c_path_goes_into_both_launchers_and_the_bot_started_now(self):
+        other = Path(tempfile.mkdtemp()) / "other.toml"
+        line = f'set "CLR_CONFIG={other.absolute()}"'
+        with mock.patch.object(service, "_is_admin", return_value=False), \
+             mock.patch.object(service, "_task_exists", return_value=False), \
+             mock.patch.object(service, "_spawn_detached", return_value=1) as spawn:
+            service._install_windows(other)
+        self.assertIn(line, service.STARTUP_SCRIPT.read_text(encoding="utf-8").splitlines())
+        spawn.assert_called_once_with(other)
+
+        ok = subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.object(service, "_is_admin", return_value=True), \
+             mock.patch.object(service, "_run", return_value=ok):
+            service._install_windows(other)
+        self.assertIn(line, service.TASK_LAUNCHER.read_text(encoding="utf-8").splitlines())
+
     def test_unelevated_install_refuses_beside_a_task(self):
         with mock.patch.object(service, "_is_admin", return_value=False), \
              mock.patch.object(service, "_task_exists", return_value=True), \
@@ -580,6 +702,16 @@ class WindowsStatePathTest(unittest.TestCase):
                                  capture_output=True, text=True, check=True)
             seen.append(out.stdout)
         self.assertEqual(seen[0], seen[1])
+
+    def test_empty_appdata_variables_still_give_absolute_paths(self):
+        """An empty APPDATA must not put the Startup launcher under the cwd."""
+        project = Path(__file__).resolve().parent.parent
+        code = "from clr import service; print(service.STARTUP_SCRIPT); print(service.TASK_LAUNCHER)"
+        env = {**NO_CLR_ENV, "APPDATA": "", "LOCALAPPDATA": ""}
+        out = subprocess.run([sys.executable, "-B", "-c", code], cwd=project, env=env,
+                             capture_output=True, text=True, check=True)
+        for line in out.stdout.splitlines():
+            self.assertTrue(Path(line).is_absolute(), line)
 
     def test_uninstall_removes_this_and_the_earlier_launcher_location(self):
         """Both hold the tokens; earlier versions kept the launcher in the app dir."""
@@ -694,9 +826,19 @@ class ShowMatchesInstallTest(unittest.TestCase):
     def test_system_unit_names_the_sudo_user(self):
         env = {**NO_CLR_ENV, "SUDO_USER": "alice"}
         with mock.patch.dict(os.environ, env, clear=True), \
-             mock.patch.object(service.sys, "platform", "linux"):
+             mock.patch.object(service.sys, "platform", "linux"), \
+             mock.patch.object(service.os, "geteuid", create=True, return_value=0):
             unit = service.show(system_scope=True)
         self.assertIn("User=alice", unit)
+
+    def test_sudo_u_as_a_non_root_account_shows_no_user(self):
+        """As install: a non-root `sudo -u` writes no User=, so show prints none."""
+        env = {**NO_CLR_ENV, "SUDO_USER": "admin"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(service.sys, "platform", "linux"), \
+             mock.patch.object(service.os, "geteuid", create=True, return_value=1000):
+            unit = service.show(system_scope=True)
+        self.assertNotIn("User=", unit)
 
     def test_windows_launcher_matches_the_installed_one(self):
         env = {**NO_CLR_ENV, "CLR_HOME": str(service.APP_DIR)}
@@ -708,6 +850,21 @@ class ShowMatchesInstallTest(unittest.TestCase):
                 None, "delete this file to stop the bot starting at logon"
             )
         self.assertEqual(shown.split("\n\n", 1)[1], "\n".join(installed))
+
+    def test_a_c_path_is_shown_as_install_writes_it(self):
+        """With -c, the unit and both launchers `show` prints carry CLR_CONFIG."""
+        other = Path(tempfile.mkdtemp()) / "other.toml"
+        env = {**NO_CLR_ENV, "CLR_HOME": str(service.APP_DIR)}
+        for platform, admin in (("linux", False), ("win32", False), ("win32", True)):
+            with self.subTest(platform=platform, elevated=admin), \
+                 mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(service.sys, "platform", platform), \
+                 mock.patch.object(service, "_is_admin", return_value=admin):
+                shown = service.show(config_path=other)
+            if platform == "linux":
+                self.assertIn([f"CLR_CONFIG={other.absolute()}"], directive(shown, "Environment"))
+            else:
+                self.assertIn(f'set "CLR_CONFIG={other.absolute()}"', shown.splitlines())
 
 
 class PidFileTest(unittest.TestCase):

@@ -417,7 +417,12 @@ def interactive_login(import_local: bool = False) -> None:
 def _step_login() -> None:
     print("\n--- 2/5  Claude account ------------------------------------------")
 
-    tokens = load_tokens()
+    try:
+        tokens = load_tokens()
+    except AuthError as e:
+        # A corrupt or unreadable store is what the login below replaces.
+        print(f"The stored login cannot be used: {e}")
+        tokens = None
     if tokens is not None:
         who = tokens.account_email or "unknown account"
         expires = dt.datetime.fromtimestamp(tokens.expires_at, dt.timezone.utc)
